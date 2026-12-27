@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import test from 'node:test'
-import { parse, transform } from '@astrojs/compiler'
+import { parse, transform } from '@astrojs/compiler-rs'
 import { experimental_AstroContainer as AstroContainer } from 'astro/container'
-import { createServer, transformWithEsbuild } from 'vite'
+import { createServer, transformWithOxc } from 'vite'
 import { root } from '../vendor.mjs'
 
 const kit = join(root, 'kit/paper-kit')
@@ -30,14 +30,14 @@ test('the paper schema validates rich takeaways and PaperHero renders their mark
     define: { __PAPER_KIT_PUBLIC_DIR__: JSON.stringify(kit) },
     plugins: [{
       name: 'compile-hero-fixture',
-      async transform(source, id) {
+      transform(source, id) {
         if (!id.endsWith('.astro')) return
-        const { code } = await transform(source, {
+        const { code } = transform(source, {
           filename: id, internalURL: 'astro/compiler-runtime', resolvePath: specifier => specifier,
         })
         // The container assertion only needs the compiled markup.
-        return transformWithEsbuild(code.replace(/^import "[^"\n]+\?astro&type=style[^"\n]*";$/gm, ''),
-          id, { loader: 'ts' })
+        return transformWithOxc(code.replace(/^import "[^"\n]+\?astro&type=style[^"\n]*";$/gm, ''),
+          id, { lang: 'ts' })
       },
     }],
   })
@@ -60,21 +60,25 @@ test('the paper schema validates rich takeaways and PaperHero renders their mark
   const { default: Hero } = await vite.ssrLoadModule('/src/components/project/PaperHero.astro')
   const container = await AstroContainer.create()
   const html = await container.renderToString(Hero, { props: { paper: en } })
-  const { ast } = await parse(html)
-  const attr = (node, name) => node.attributes.find(attribute => attribute.name === name)?.value
-  const hero = ast.children.find(node => node.name === 'section')
-  const children = hero.children.filter(node => node.type === 'element')
-  const takeaway = children[children.findIndex(node => node.name === 'h1') + 1]
-  assert.equal(takeaway.name, 'section')
+  const { ast } = parse(html)
+  const tag = node => node.openingElement?.name.name
+  const elements = node => node.children.filter(child => child.type === 'JSXElement')
+  const attr = (node, name) => node.openingElement.attributes.find(attribute => attribute.name.name === name)?.value.value
+  const hero = ast.body.find(node => tag(node) === 'section')
+  const children = elements(hero)
+  const heading = children.findIndex(node => tag(node) === 'h1')
+  assert.notEqual(heading, -1)
+  const takeaway = children[heading + 1]
+  assert.equal(tag(takeaway), 'section')
   assert.equal(attr(takeaway, 'id'), 'takeaway')
-  const [label, paragraph] = takeaway.children.filter(node => node.type === 'element')
-  assert.equal(label.name, 'h2')
+  const [label, paragraph] = elements(takeaway)
+  assert.equal(tag(label), 'h2')
   assert.equal(label.children[0].value, 'Takeaway')
   assert.equal(attr(label, 'id'), 'takeaway-label')
   assert.equal(attr(takeaway, 'aria-labelledby'), attr(label, 'id'))
-  assert.equal(paragraph.name, 'p')
-  const spans = paragraph.children.filter(node => node.type === 'element')
-  assert.deepEqual(spans.map(node => [node.name, node.children[0].value]), [['i', 'italic'], ['sub', 's'], ['a', 'link']])
+  assert.equal(tag(paragraph), 'p')
+  const spans = elements(paragraph)
+  assert.deepEqual(spans.map(node => [tag(node), node.children[0].value]), [['i', 'italic'], ['sub', 's'], ['a', 'link']])
   assert.equal(attr(spans[2], 'href'), href)
 })
 

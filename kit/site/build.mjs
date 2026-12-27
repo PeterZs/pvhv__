@@ -432,8 +432,10 @@ async function main(args) {
   const npm = spawnSync('npm', ['--version'], { stdio: 'inherit' })
   if (npm.error) throw npm.error
   if (npm.status !== 0) throw new Error('npm --version exited with ' + (npm.signal ?? npm.status))
-  const [major, minor] = process.versions.node.split('.').map(Number)
-  if (major < 22 || (major === 22 && minor < 19)) throw new Error('Node 22.19 or newer is required')
+  const [major, minor, patch] = process.versions.node.split('.').map(Number)
+  if (major < 22 || (major === 22 && (minor < 23 || (minor === 23 && patch < 4)))) {
+    throw new Error('Node 22.23.4 or newer is required')
+  }
   const docs = join(root, outputRoot)
   const abort = new AbortController()
   const interrupt = signal => abort.abort(new Error('Interrupted by ' + signal))
