@@ -150,6 +150,8 @@ export default defineConfig({
   outDir: resolveOutputDirectory(),
   base: requestedBase ? requestedBase.replace(/\/?$/, '/') : '/',
   trailingSlash: 'always',
+  // Keep whitespace between inline elements that Astro 7 removes by default.
+  compressHTML: true,
   build: { format: 'directory', inlineStylesheets: 'always' },
   vite: {
     plugins: [tailwind()],

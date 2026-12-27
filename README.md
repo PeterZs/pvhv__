@@ -72,7 +72,7 @@ PVHV_MODELS_CACHE="$PWD/models/cache" python demo/export_scene.py --check
 
 GitHub Pages publishes `docs/` from `main` at `/pvhv/`. The empty `docs/.nojekyll` disables Jekyll so the tracked Astro bundles under `docs/_astro/` are served. The page content, kit source and checks live in `kit/`, outside the published tree.
 
-Build with Node 22.19 or newer. A clean clone needs npm registry access to install the locked dependencies.
+Build with Node 22.23.4 or newer. A clean clone needs npm registry access to install the locked dependencies.
 
 ```sh
 npm ci --prefix kit --include=dev
@@ -105,7 +105,7 @@ node kit/site/tools/browser_check.mjs --shots /tmp/pvhv-screenshots
 node kit/site/tools/lighthouse.mjs --out /tmp/pvhv-lighthouse
 ```
 
-The vendor check verifies the recorded hashes. The vendored files match Studio commit `a66dd43`, which ports PVHV's takeaway and PostCSS changes onto `0c7c2d3`. Running `node kit/site/vendor.mjs check --studio /path/to/web-style-studio` reports no mismatches.
+The vendor check verifies the recorded hashes. Studio commit `a66dd43` ports PVHV's takeaway and PostCSS changes onto `0c7c2d3`. All but three vendored files match that commit. `kit/package.json` and `kit/package-lock.json` use the patched packages from Studio commit `fcab653`. `kit/paper-kit/astro.config.mjs` sets `compressHTML: true`. Running `node kit/site/vendor.mjs check --studio /path/to/web-style-studio` reports these three files as mismatches. Importing `a66dd43` again would restore packages with known advisories.
 
 Run `node kit/site/vendor.mjs update --studio /path/to/web-style-studio --commit <sha>` to import the studio files. Install dependencies with `npm ci --prefix kit --include=dev` and rebuild.
 
