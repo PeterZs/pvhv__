@@ -163,7 +163,7 @@ function edit(path, after = '') {
 }
 
 function keptFile(dir, output, path) {
-  const folder = output.match(/kit\/paper-kit\/\.astro\/replaced-\w+/)?.[0]
+  const folder = output.match(/Kept the replaced and removed files in (kit\/paper-kit\/\.astro\/replaced-\w+)/)?.[1]
   assert.ok(folder, output)
   const kept = join(dir, folder, path)
   assert.ok(output.includes(kept), output)
@@ -262,7 +262,7 @@ test('an interrupted vendor update can be repeated', async t => {
     })
     const output = expect(run(dir, b), 0)
     for (const folder of folders) {
-      assert.ok(output.includes(`An update that did not finish kept the files that it moved in ${area}/${folder}`), output)
+      assert.ok(output.includes(`An earlier update kept the files that it moved in ${area}/${folder}`), output)
     }
     expect(run(dir, verify), 0)
     const record = JSON.parse(read(join(dir, manifest)))
@@ -330,34 +330,42 @@ test('an interrupted vendor update can be repeated', async t => {
     assert.equal(result.signal, 'SIGKILL')
     repeat(dir)
   })
-  await t.test('a failed marker removal reports the error after success', t => {
+  await t.test('a failed incoming cleanup reports the error without failing the update', t => {
     const dir = join(temporary(t), 'site')
     cpSync(initial, dir, { recursive: true })
     const result = run(dir, b, `
       fs.rm = async (path, options) => {
-        if (path.startsWith(resolve('${area}/replaced-')) && path.endsWith('/incoming')) throw new Error('marker removal failed')
+        if (path.startsWith(resolve('${area}/replaced-')) && path.endsWith('/incoming')) throw new Error('incoming cleanup failed')
         return rm(path, options)
       }
     `)
-    assert.match(expect(result, 0), /VENDOR: PASS.*\n.*marker removal failed/)
+    expect(result, 0, 'incoming cleanup failed', 'VENDOR: PASS')
     repeat(dir)
   })
-  await t.test('the recovery notice precedes removal of incoming', t => {
-    const dir = join(temporary(t), 'site')
-    cpSync(initial, dir, { recursive: true })
-    const result = run(dir, b, `
-      fs.rm = async (path, options) => {
-        await rm(path, options)
-        if (path.startsWith(resolve('${area}/replaced-')) && path.endsWith('/incoming')) process.kill(process.pid, 'SIGKILL')
-      }
-    `)
-    assert.equal(result.signal, 'SIGKILL')
-    assert.match(result.output, /VENDOR: PASS/)
-    assert.match(result.output, /Kept the replaced and removed files in kit\/paper-kit\/\.astro\/replaced-/)
-    const before = snapshot(dir)
-    expect(run(dir, b), 0)
-    assert.deepEqual(snapshot(dir), before)
-  })
+  for (const kill of [true, false]) {
+    await t.test(kill ? 'killed after incoming cleanup' : 'completed update', t => {
+      const dir = join(temporary(t), 'site')
+      cpSync(initial, dir, { recursive: true })
+      const result = run(dir, b, kill ? `
+        fs.rm = async (path, options) => {
+          await rm(path, options)
+          if (path.startsWith(resolve('${area}/replaced-')) && path.endsWith('/incoming')) process.kill(process.pid, 'SIGKILL')
+        }
+      ` : '')
+      if (kill) assert.equal(result.signal, 'SIGKILL')
+      else expect(result, 0, 'VENDOR: PASS')
+      const folders = readdirSync(join(dir, area))
+      assert.equal(folders.length, 1)
+      const folder = join(dir, area, folders[0])
+      assert.ok(existsSync(join(folder, 'kit', theme)))
+      assert.ok(!existsSync(join(folder, 'incoming')))
+      const before = snapshot(dir)
+      repeat(dir)
+      assert.deepEqual(snapshot(dir), before)
+      rmSync(folder, { recursive: true })
+      assert.doesNotMatch(expect(run(dir, b), 0), /An earlier update|replaced-/)
+    })
+  }
   for (const kill of [true, false]) for (const newer of [false, true]) {
     const name = kill ? 'killed after move' : 'put-back fails'
     await t.test(name + (newer ? ' with a later save' : ''), t => {
@@ -368,7 +376,7 @@ test('an interrupted vendor update can be repeated', async t => {
       if (kill) assert.equal(result.signal, 'SIGKILL')
       else expect(result, 1, 'it could not be put back')
       if (newer) write(join(dir, path), 'later')
-      const output = expect(run(dir, b), newer ? 1 : 0, 'An update that did not finish')
+      const output = expect(run(dir, b), newer ? 1 : 0, 'An earlier update')
       if (newer) {
         assert.ok(output.includes(path))
         assert.equal(read(join(dir, path)), 'later')
@@ -376,8 +384,10 @@ test('an interrupted vendor update can be repeated', async t => {
       const folder = output.match(/kit\/paper-kit\/\.astro\/replaced-\w+/)[0]
       assert.equal(read(join(dir, folder, path)), 'edited')
       const incoming = join(dir, folder, 'incoming')
-      assert.ok(readdirSync(incoming).every(name => /^[a-f0-9]{64}$/.test(name)))
-      assert.equal(read(join(incoming, hash(theme))), 'new theme')
+      if (kill) {
+        assert.ok(readdirSync(incoming).every(name => /^[a-f0-9]{64}$/.test(name)))
+        assert.equal(read(join(incoming, hash(theme))), 'new theme')
+      } else assert.ok(!existsSync(incoming))
     })
   }
 })
@@ -398,7 +408,7 @@ test('the tools stop at a Git path that is not valid UTF-8', async t => {
   await t.test('the build does not copy ignored tool files', t => {
     const dir = site(t)
     const folder = join(dir, 'kit/site/__pycache__')
-    mkdirSync(folder)
+    mkdirSync(folder, { recursive: true })
     const path = Buffer.concat([Buffer.from(folder + '/'), Buffer.from('a\xff.pyc', 'latin1')])
     writeFileSync(path, 'keep')
     expect(run(dir, build), 0)
