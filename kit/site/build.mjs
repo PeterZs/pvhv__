@@ -86,7 +86,7 @@ export async function validateStaging(stage, assets) {
 
 async function build(stage, lock) {
   // Font staging and Astro replace and delete files, so run where nobody else saves any.
-  const skip = ['kit/node_modules', 'kit/.astro', ...['node_modules', '.astro', '.generated', 'public', 'dist-site']
+  const skip = ['kit/site', 'kit/node_modules', 'kit/.astro', ...['node_modules', '.astro', '.generated', 'public', 'dist-site']
     .map(name => 'kit/paper-kit/' + name)]
   await cp(join(root, 'kit'), join(stage, 'kit'), { recursive: true, filter: path => !skip.includes(relative(root, path)) })
   await symlink(join(root, 'kit/node_modules'), join(stage, 'kit/node_modules'))
@@ -400,6 +400,8 @@ async function main(args) {
     await withSiteLock(root, async lock => {
       abort.signal.throwIfAborted()
       await checkVendor(root)
+      // The copy reads names as text and would fail first on an invalid Git name.
+      if (!check) committedOutput(root)
       await requireDirectory(docs)
       for (const directory of directories) await requireDirectory(join(docs, directory))
       // Publish reads Git and the live files itself; only --check compares against this snapshot.

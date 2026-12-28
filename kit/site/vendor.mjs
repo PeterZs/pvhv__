@@ -188,9 +188,8 @@ export async function checkVendor(repo, studio) {
 async function update(repo, studio, ref) {
   const area = join(repo, lockDir)
   for (const name of await readdir(area).catch(ignoreMissing) ?? []) {
-    if (name.startsWith('replaced-') && ['incoming', 'kit'].every(part => existsSync(join(area, name, part)))) {
-      console.log(`An update that did not finish kept the files that it moved in ${lockDir}/${name}`)
-    }
+    if (!name.startsWith('replaced-') || !['incoming', 'kit'].every(part => existsSync(join(area, name, part)))) continue
+    console.log(`An update that did not finish kept the files that it moved in ${lockDir}/${name}`)
   }
   const commit = git(studio, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}'])
     .toString('utf8').trim()
@@ -248,10 +247,11 @@ async function update(repo, studio, ref) {
     if (moved) console.log(notice)
   } catch (error) {
     if (moved) error.message += '\n' + notice
-    else await rm(recovery, { recursive: true, force: true }).catch(() => {})
     throw error
+  } finally {
+    if (!moved) await rm(recovery, { recursive: true, force: true }).catch(error => console.error(error.message))
   }
-  await rm(moved ? temporary : recovery, { recursive: true, force: true })
+  return moved && temporary
 }
 
 async function main([command, ...args]) {
@@ -268,9 +268,11 @@ async function main([command, ...args]) {
     throw new Error('Usage: node kit/site/vendor.mjs check [--studio <path>] | update --studio <path> --commit <sha>')
   }
   await withSiteLock(root, async () => {
-    if (command === 'update') await update(root, studio, commit)
+    const marker = command === 'update' && await update(root, studio, commit)
     const manifest = await checkVendor(root, studio)
     console.log(`VENDOR: PASS (${Object.keys(manifest.files).length} files, studio ${manifest.commit})`)
+    // Remove the marker last so a retry after any interruption still names the folder.
+    if (marker) await rm(marker, { recursive: true, force: true }).catch(error => console.error(error.message))
   })
 }
 

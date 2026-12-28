@@ -100,7 +100,7 @@ function run(dir, args, preload = '', env = {}) {
     const options = preload ? ['--import', 'data:text/javascript,' + encodeURIComponent(hook)] : []
     const child = spawnSync(process.execPath, [...options, ...args], {
       cwd: dir, stdio: ['ignore', fd, fd],
-      // npm would put its compile cache into TMPDIR, which one test compares.
+      // npm would otherwise put its compile cache in TMPDIR, which test 10 compares.
       env: { ...clean, NODE_DISABLE_COMPILE_CACHE: '1', ...env },
     })
     if (child.error) throw child.error
@@ -252,6 +252,25 @@ test('a vendor update stops before it writes when it meets a file it did not wri
 
 test('an interrupted vendor update can be repeated', async t => {
   const { dir: initial, source, a, b, verify } = studio(t)
+  // Exclude the completed update to A from the interrupted run's recovery folders.
+  rmSync(join(initial, area), { recursive: true, force: true })
+  function repeat(dir) {
+    const folders = readdirSync(join(dir, area)).filter(name => {
+      const kit = join(dir, area, name, 'kit')
+      return name.startsWith('replaced-') && existsSync(kit) &&
+        readdirSync(kit, { recursive: true, withFileTypes: true }).some(entry => entry.isFile())
+    })
+    const output = expect(run(dir, b), 0)
+    for (const folder of folders) {
+      assert.ok(output.includes(`An update that did not finish kept the files that it moved in ${area}/${folder}`), output)
+    }
+    expect(run(dir, verify), 0)
+    const record = JSON.parse(read(join(dir, manifest)))
+    assert.equal(record.commit, b.at(-1))
+    for (const name of Object.keys(record.files)) {
+      assert.deepEqual(readFileSync(join(dir, 'kit', name)), git(source, 'show', record.commit + ':' + name))
+    }
+  }
   let finished = false, reversed = false
   for (let n = 1; !finished; n++) {
     await t.test('stop before operation ' + n, t => {
@@ -259,7 +278,7 @@ test('an interrupted vendor update can be repeated', async t => {
       cpSync(initial, dir, { recursive: true })
       const result = run(dir, b, `
         let remaining = ${n}
-        for (const op of ['rename', 'link']) {
+        for (const op of ['rename', 'link', 'rm']) {
           const original = fs[op]
           fs[op] = (...args) => {
             if (!--remaining) process.kill(process.pid, 'SIGKILL')
@@ -275,16 +294,54 @@ test('an interrupted vendor update can be repeated', async t => {
         expect(run(dir, a), 1, theme)
         assert.deepEqual(snapshot(dir), before)
       }
-      expect(run(dir, b), 0)
-      expect(run(dir, verify), 0)
-      const record = JSON.parse(read(join(dir, manifest)))
-      assert.equal(record.commit, b.at(-1))
-      for (const name of Object.keys(record.files)) {
-        assert.deepEqual(readFileSync(join(dir, 'kit', name)), git(source, 'show', record.commit + ':' + name))
-      }
+      repeat(dir)
     })
   }
   assert.ok(reversed)
+  await t.test('an update that moves nothing cleans up on failure and retry', t => {
+    const dir = join(temporary(t), 'site')
+    cpSync(initial, dir, { recursive: true })
+    renameSync(join(dir, manifest), join(dir, 'previous'))
+    expect(run(dir, a, `
+      fs.link = async (from, to) => {
+        if (to === resolve('${manifest}')) throw new Error('install failed')
+        return link(from, to)
+      }
+    `), 1, 'install failed')
+    assert.deepEqual(readdirSync(join(dir, area)), [])
+    expect(run(dir, a), 0)
+    assert.deepEqual(readdirSync(join(dir, area)), [])
+  })
+  await t.test('killed during the final manifest check', t => {
+    const dir = join(temporary(t), 'site')
+    cpSync(initial, dir, { recursive: true })
+    const result = run(dir, b, `
+      const target = resolve('${manifest}')
+      let installed = false
+      fs.link = async (from, to) => {
+        await link(from, to)
+        if (to === target) installed = true
+      }
+      fs.readFile = (path, ...args) => {
+        if (installed && path === target) process.kill(process.pid, 'SIGKILL')
+        return readFile(path, ...args)
+      }
+    `)
+    assert.equal(result.signal, 'SIGKILL')
+    repeat(dir)
+  })
+  await t.test('a failed marker removal reports the error after success', t => {
+    const dir = join(temporary(t), 'site')
+    cpSync(initial, dir, { recursive: true })
+    const result = run(dir, b, `
+      fs.rm = async (path, options) => {
+        if (path.startsWith(resolve('${area}/replaced-')) && path.endsWith('/incoming')) throw new Error('marker removal failed')
+        return rm(path, options)
+      }
+    `)
+    assert.match(expect(result, 0), /VENDOR: PASS.*\n.*marker removal failed/)
+    repeat(dir)
+  })
   await t.test('the recovery notice precedes removal of incoming', t => {
     const dir = join(temporary(t), 'site')
     cpSync(initial, dir, { recursive: true })
@@ -295,6 +352,7 @@ test('an interrupted vendor update can be repeated', async t => {
       }
     `)
     assert.equal(result.signal, 'SIGKILL')
+    assert.match(result.output, /VENDOR: PASS/)
     assert.match(result.output, /Kept the replaced and removed files in kit\/paper-kit\/\.astro\/replaced-/)
     const before = snapshot(dir)
     expect(run(dir, b), 0)
@@ -337,20 +395,31 @@ test('a file saved while the vendor update runs is put back', async t => {
 
 test('the tools stop at a Git path that is not valid UTF-8', async t => {
   const { dir: initial, b } = studio(t)
-  const names = ['kit/a?.txt', join(out, '_astro/a?.js')]
+  await t.test('the build does not copy ignored tool files', t => {
+    const dir = site(t)
+    const folder = join(dir, 'kit/site/__pycache__')
+    mkdirSync(folder)
+    const path = Buffer.concat([Buffer.from(folder + '/'), Buffer.from('a\xff.pyc', 'latin1')])
+    writeFileSync(path, 'keep')
+    expect(run(dir, build), 0)
+    assert.equal(read(path), 'keep')
+  })
+  const ignored = 'kit/assets/__pycache__/a?.pyc'
+  const names = ['kit/a?.txt', join(out, '_astro/a?.js'), ignored]
   if (out) names.push(join(out, 'assets/a?.webp'))
   for (const name of names) {
-    for (const state of ['untracked', 'staged', 'committed', 'last commit only']) {
+    for (const state of name === ignored ? ['last commit only'] : ['untracked', 'staged', 'committed', 'last commit only']) {
       const dir = join(temporary(t), 'site')
       cpSync(initial, dir, { recursive: true })
       const path = Buffer.concat([Buffer.from(dir + '/'), Buffer.from(name.replace('?', '\xff'), 'latin1')])
       mkdirSync(dirname(join(dir, name)), { recursive: true })
       writeFileSync(path, 'keep')
+      if (name === ignored) git(dir, 'add', '-f', '--', name)
       if (state === 'staged') git(dir, 'add', '-A')
       if (state === 'committed' || state === 'last commit only') commit(dir)
       if (state === 'last commit only') {
         git(dir, 'rm', '--cached', '-q', '--', name)
-        renameSync(path, join(dir, 'away'))
+        if (name !== ignored) renameSync(path, join(dir, 'away'))
       }
       const before = snapshot(dir)
       for (const args of state === 'last commit only' ? [build] : [check, b, build]) {
