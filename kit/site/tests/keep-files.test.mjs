@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readdirSync, readFileSync, readlinkSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+  readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import test from 'node:test'
@@ -12,6 +12,7 @@ const out = 'docs'
 const prefix = 'pvhv-keep-'
 const area = 'kit/paper-kit/.astro'
 const manifest = 'kit/VENDOR.json'
+const long = 'x'.repeat(252) + '.js'
 const old = join(out, '_astro/old.js')
 const theme = 'dist/theme.css'
 const added = 'paper-kit/src/lib/added.ts'
@@ -57,13 +58,21 @@ function site(t, same = false) {
   const stub = `
     import './stage-fonts.mjs'
     import { cpSync, mkdirSync, writeFileSync } from 'node:fs'
+    if (process.env.FAIL_BUILD) {
+      mkdirSync('kit/.astro/.prerender/chunks', { recursive: true })
+      writeFileSync('kit/.astro/.prerender/chunks/x.mjs', 'partial')
+      if (process.env.FAIL_BUILD === 'exit') process.exit(1)
+      process.kill(process.ppid, process.env.FAIL_BUILD)
+      process.exit(0)
+    }
     const out = process.env.PAPER_KIT_OUT + '/'
+    mkdirSync(out, { recursive: true })
     for (const name of ['ko', '_astro']) mkdirSync(out + name)
     writeFileSync(out + '.paper-kit-output', '')
     for (const page of ['index.html', 'ko/index.html']) writeFileSync(out + page, '${same ? 'old' : 'new'}')
     writeFileSync(out + '_astro/shared.css', 'shared')
     if (!${same}) writeFileSync(out + '_astro/new.js', 'new')
-    cpSync('kit/assets/fonts', out + 'fonts', { recursive: true })
+    cpSync('kit/paper-kit/public/fonts', out + 'fonts', { recursive: true })
   `
   write(join(dir, 'kit', script), stub)
   const record = JSON.parse(read(join(dir, manifest)))
@@ -90,7 +99,9 @@ function run(dir, args, preload = '', env = {}) {
     `
     const options = preload ? ['--import', 'data:text/javascript,' + encodeURIComponent(hook)] : []
     const child = spawnSync(process.execPath, [...options, ...args], {
-      cwd: dir, stdio: ['ignore', fd, fd], env: { ...clean, ...env },
+      cwd: dir, stdio: ['ignore', fd, fd],
+      // npm would put its compile cache into TMPDIR, which one test compares.
+      env: { ...clean, NODE_DISABLE_COMPILE_CACHE: '1', ...env },
     })
     if (child.error) throw child.error
     return { status: child.status, signal: child.signal, output: read(file) }
@@ -106,13 +117,15 @@ function expect(result, status, ...messages) {
   return result.output
 }
 
-function studio(t) {
+function studio(t, extra) {
   const dir = site(t), source = temporary(t)
   git(source, 'init', '-q')
   for (const name of Object.keys(JSON.parse(read(join(dir, manifest))).files)) {
     write(join(source, name), readFileSync(join(dir, 'kit', name)))
   }
+  if (extra) write(join(source, extra), 'old')
   const a = commit(source)
+  if (extra) write(join(source, extra), 'new')
   write(join(source, theme), 'new theme')
   write(join(source, added), 'added')
   if (!existsSync(join(source, shared))) write(join(source, shared), 'export {}')
@@ -167,12 +180,18 @@ function independent(live, kept) {
 }
 
 test('a file that changes during publish returns as a file separate from its kept copy', async t => {
-  for (const same of [false, true]) await t.test(same ? 'removal only' : 'normal', t => {
-    const dir = site(t, same), live = join(dir, old)
+  for (const mode of ['normal', 'removal only', 'long name']) await t.test(mode, t => {
+    const dir = site(t, mode === 'removal only')
+    const path = mode === 'long name' ? join(out, '_astro', long) : old
+    const live = join(dir, path)
+    if (path !== old) {
+      renameSync(join(dir, old), live)
+      commit(dir)
+    }
     chmodSync(live, 0o640)
     const before = lstatSync(live)
-    const output = expect(run(dir, build, edit(old)), 1, 'changed during publish')
-    const kept = keptFile(dir, output, old)
+    const output = expect(run(dir, build, edit(path)), 1, 'changed during publish')
+    const kept = keptFile(dir, output, path)
     assert.equal(lstatSync(live).ino, before.ino)
     assert.equal(lstatSync(live).mode, before.mode)
     independent(live, kept)
@@ -266,22 +285,49 @@ test('an interrupted vendor update can be repeated', async t => {
     })
   }
   assert.ok(reversed)
-  for (const kill of [true, false]) await t.test(kill ? 'killed after move' : 'put-back fails', t => {
+  await t.test('the recovery notice precedes removal of incoming', t => {
     const dir = join(temporary(t), 'site')
     cpSync(initial, dir, { recursive: true })
-    const path = 'kit/' + theme
-    const result = run(dir, b, kill ? edit(path, "process.kill(process.pid, 'SIGKILL')") : edit(path) + denied)
-    if (kill) assert.equal(result.signal, 'SIGKILL')
-    else expect(result, 1, 'it could not be put back')
-    const output = expect(run(dir, b), 0, 'An update that did not finish')
-    const folder = output.match(/kit\/paper-kit\/\.astro\/replaced-\w+/)[0]
-    assert.equal(read(join(dir, folder, path)), 'edited')
+    const result = run(dir, b, `
+      fs.rm = async (path, options) => {
+        await rm(path, options)
+        if (path.startsWith(resolve('${area}/replaced-')) && path.endsWith('/incoming')) process.kill(process.pid, 'SIGKILL')
+      }
+    `)
+    assert.equal(result.signal, 'SIGKILL')
+    assert.match(result.output, /Kept the replaced and removed files in kit\/paper-kit\/\.astro\/replaced-/)
+    const before = snapshot(dir)
+    expect(run(dir, b), 0)
+    assert.deepEqual(snapshot(dir), before)
   })
+  for (const kill of [true, false]) for (const newer of [false, true]) {
+    const name = kill ? 'killed after move' : 'put-back fails'
+    await t.test(name + (newer ? ' with a later save' : ''), t => {
+      const dir = join(temporary(t), 'site')
+      cpSync(initial, dir, { recursive: true })
+      const path = 'kit/' + theme
+      const result = run(dir, b, kill ? edit(path, "process.kill(process.pid, 'SIGKILL')") : edit(path) + denied)
+      if (kill) assert.equal(result.signal, 'SIGKILL')
+      else expect(result, 1, 'it could not be put back')
+      if (newer) write(join(dir, path), 'later')
+      const output = expect(run(dir, b), newer ? 1 : 0, 'An update that did not finish')
+      if (newer) {
+        assert.ok(output.includes(path))
+        assert.equal(read(join(dir, path)), 'later')
+      }
+      const folder = output.match(/kit\/paper-kit\/\.astro\/replaced-\w+/)[0]
+      assert.equal(read(join(dir, folder, path)), 'edited')
+      const incoming = join(dir, folder, 'incoming')
+      assert.ok(readdirSync(incoming).every(name => /^[a-f0-9]{64}$/.test(name)))
+      assert.equal(read(join(incoming, hash(theme))), 'new theme')
+    })
+  }
 })
 
 test('a file saved while the vendor update runs is put back', async t => {
-  for (const path of ['kit/' + theme, manifest]) await t.test(path, t => {
-    const { dir, b } = studio(t)
+  const extra = 'paper-kit/src/lib/' + long
+  for (const path of ['kit/' + theme, manifest, 'kit/' + extra]) await t.test(path, t => {
+    const { dir, b } = studio(t, path.endsWith(long) ? extra : undefined)
     const before = read(join(dir, manifest))
     const output = expect(run(dir, b, edit(path)), 1, path + ' changed during the update')
     if (path !== manifest) assert.equal(read(join(dir, manifest)), before)
@@ -295,10 +341,9 @@ test('the tools stop at a Git path that is not valid UTF-8', async t => {
   if (out) names.push(join(out, 'assets/a?.webp'))
   for (const name of names) {
     for (const state of ['untracked', 'staged', 'committed', 'last commit only']) {
-      if (state === 'last commit only' && name.startsWith('kit/')) continue
       const dir = join(temporary(t), 'site')
       cpSync(initial, dir, { recursive: true })
-      const path = Buffer.from(join(dir, name.replace('?', '\xff')), 'latin1')
+      const path = Buffer.concat([Buffer.from(dir + '/'), Buffer.from(name.replace('?', '\xff'), 'latin1')])
       mkdirSync(dirname(join(dir, name)), { recursive: true })
       writeFileSync(path, 'keep')
       if (state === 'staged') git(dir, 'add', '-A')
@@ -340,7 +385,7 @@ test('a vendor update copies the Astro configuration it needs', t => {
 })
 
 test('a signal before the final line never ends in success', async t => {
-  for (const mode of ['checking files', 'last install', 'no changes', '--check']) await t.test(mode, t => {
+  for (const mode of ['checking files', 'last comparison', 'last install', 'no changes', '--check']) await t.test(mode, t => {
     const same = ['no changes', '--check'].includes(mode)
     const dir = site(t, same)
     if (same) {
@@ -350,7 +395,7 @@ test('a signal before the final line never ends in success', async t => {
     const install = mode === 'last install'
     const page = install ? 'ko/index.html' : 'index.html'
     const hook = `
-      const target = resolve('${join(out, page)}')
+      const target = resolve('${mode === 'last comparison' ? old : join(out, page)}')
       fs.${install ? 'link' : 'readFile'} = async (...args) => {
         const value = await ${install ? 'link' : 'readFile'}(...args)
         if (args[${install ? 1 : 0}] === target) process.kill(process.pid, 'SIGTERM')
@@ -365,16 +410,54 @@ test('a signal before the final line never ends in success', async t => {
   })
 })
 
-test('files of a failed Astro build do not fail the vendor check', t => {
-  const dir = site(t)
-  const path = join(dir, 'kit/.astro/.prerender/chunks/x.mjs')
-  write(path, 'keep')
-  expect(run(dir, check), 0)
-  assert.equal(read(path), 'keep')
-  const output = expect(run(dir, build), 0, 'Kept the files of a failed build in ' + area + '/replaced-')
-  const folder = output.match(/kit\/paper-kit\/\.astro\/replaced-\w+/)[0]
-  assert.equal(read(join(dir, folder, 'prerender/chunks/x.mjs')), 'keep')
-  assert.ok(!existsSync(path))
-  write(join(dir, 'kit/.astro/keep.txt'), '')
-  expect(run(dir, check), 1, 'kit/.astro/keep.txt')
+test('a failed or interrupted build leaves nothing in the checkout', async t => {
+  for (const failure of ['exit', 'SIGTERM', 'SIGKILL']) await t.test(failure, t => {
+    const dir = site(t), TMPDIR = temporary(t)
+    write(join(TMPDIR, prefix.replace('keep-', 'site-other/keep.txt')), 'keep')
+    write(join(dir, 'kit/node_modules/keep.txt'), 'keep')
+    const before = snapshot(dir), other = snapshot(TMPDIR)
+    const result = run(dir, build, '', { TMPDIR, FAIL_BUILD: failure })
+    if (failure === 'SIGKILL') assert.equal(result.signal, failure)
+    else expect(result, 1, failure === 'exit' ? 'build exited with 1' : 'Interrupted by SIGTERM')
+    assert.deepEqual(snapshot(dir), before)
+    expect(run(dir, check), 0)
+    if (failure !== 'SIGKILL') assert.deepEqual(snapshot(TMPDIR), other)
+    else {
+      const leftover = snapshot(TMPDIR)
+      for (const [path, value] of other) assert.deepEqual(leftover.get(path), value)
+      expect(run(dir, build, '', { TMPDIR }), 0)
+      assert.deepEqual(snapshot(TMPDIR), leftover)
+    }
+  })
+})
+
+test('the build leaves files in the generated folders of the kit alone', async t => {
+  for (const links of [false, true]) await t.test(links ? 'links' : 'folders', t => {
+    const dir = site(t), outside = temporary(t)
+    const kit = join(dir, 'kit'), paper = join(kit, 'paper-kit')
+    if (links) for (const name of ['public', '.generated']) {
+      mkdirSync(join(outside, name))
+      symlinkSync(join(outside, name), join(paper, name))
+    }
+    write(join(paper, 'public/fonts/mine.txt'), 'mine')
+    write(join(paper, '.generated/fonts.css'), 'edited')
+    write(join(kit, 'node_modules/keep.txt'), 'keep')
+    mkdirSync(join(dir, area))
+    if (links) {
+      const before = snapshot(dir), external = snapshot(outside)
+      for (const args of [check, build]) {
+        expect(run(dir, args), 1, 'Unlisted kit file: kit/paper-kit/public', 'Unlisted kit file: kit/paper-kit/.generated')
+        assert.deepEqual(snapshot(dir), before)
+        assert.deepEqual(snapshot(outside), external)
+      }
+      return
+    }
+    const before = snapshot(kit)
+    const output = expect(run(dir, build), 0)
+    const folder = output.match(/kit\/paper-kit\/\.astro\/replaced-\w+/)[0]
+    renameSync(join(dir, folder), join(dir, 'recovery'))
+    assert.deepEqual(snapshot(kit), before)
+    assert.deepEqual(readdirSync(join(dir, out, 'fonts')).sort(), readdirSync(join(kit, 'assets/fonts')).sort())
+    assert.equal(read(join(dir, out, 'index.html')), 'new')
+  })
 })

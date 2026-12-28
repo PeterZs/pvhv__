@@ -1,11 +1,11 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
+import { cp, link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { checkVendor, gitEnv, gitPath, prerender, printable, putBack, root, withSiteLock } from './vendor.mjs'
+import { checkVendor, gitEnv, gitPath, ignoreMissing, printable, putBack, root, withSiteLock } from './vendor.mjs'
 
 const pages = ['index.html', 'ko/index.html']
 const directories = ['_astro', 'ko', 'fonts']
@@ -23,13 +23,13 @@ const fontPaths = ['Geist-Variable.woff2', 'GeistMono-Variable.woff2', 'SCDream4
   'LICENSE-S-Core-Dream.txt', 'LICENSE-S-Core-Dream.png', 'OFL-Geist.txt', 'SHA256SUMS']
   .map(name => 'fonts/' + name)
 
+const statIfPresent = path => lstat(path).catch(ignoreMissing)
+
 export async function inventory(directory, names = outputPaths, checkDirectory = () => {}) {
   const files = new Map()
   async function visit(path) {
     const target = join(directory, path)
-    const info = await lstat(target).catch(error => {
-      if (error.code !== 'ENOENT') throw error
-    })
+    const info = await statIfPresent(target)
     if (!info) return
     if (path.split('/').includes('.git')) throw new Error('Git metadata in output: ' + path)
     if (info.isDirectory()) {
@@ -84,11 +84,16 @@ export async function validateStaging(stage, assets) {
   return staged
 }
 
-function build(stage, lock) {
+async function build(stage, lock) {
+  // Font staging and Astro replace and delete files, so run where nobody else saves any.
+  const skip = ['kit/node_modules', 'kit/.astro', ...['node_modules', '.astro', '.generated', 'public', 'dist-site']
+    .map(name => 'kit/paper-kit/' + name)]
+  await cp(join(root, 'kit'), join(stage, 'kit'), { recursive: true, filter: path => !skip.includes(relative(root, path)) })
+  await symlink(join(root, 'kit/node_modules'), join(stage, 'kit/node_modules'))
   return new Promise((done, reject) => {
     const child = spawn(process.execPath, ['kit/paper-kit/scripts/build.mjs'], {
-      cwd: root,
-      env: { ...process.env, PAPER_KIT_BASE: base, PAPER_KIT_ASSET_DIR: join(root, 'docs'), PAPER_KIT_OUT: stage },
+      cwd: stage,
+      env: { ...process.env, PAPER_KIT_BASE: base, PAPER_KIT_ASSET_DIR: join(root, 'docs'), PAPER_KIT_OUT: join(stage, 'out') },
       stdio: ['inherit', 'inherit', 'inherit', lock],
     })
     child.once('error', reject)
@@ -99,18 +104,9 @@ function build(stage, lock) {
   })
 }
 
-async function statIfPresent(path) {
-  try {
-    return await lstat(path)
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error
-  }
-}
-
 function committedOutput(root) {
-  const stdio = ['ignore', 'pipe', 'pipe']
-  const git = args => execFileSync('git', ['-C', root, '--literal-pathspecs', ...args, '--', outputRoot], {
-    env: gitEnv(), maxBuffer: 64 * 1024 * 1024, stdio,
+  const git = args => execFileSync('git', ['-C', root, '--literal-pathspecs', ...args, '--', 'kit', outputRoot], {
+    env: gitEnv(), maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
   })
 
   function* records(bytes) {
@@ -119,7 +115,6 @@ function committedOutput(root) {
       const tab = bytes.indexOf(9, start)
       if (end < 0 || tab < 0 || tab >= end) throw new Error('unexpected Git output')
       const path = gitPath(bytes.subarray(tab + 1, end))
-      // Decode all of docs, but publish only the generated paths.
       if (publishedPaths.some(name => path === name || path.startsWith(name + '/'))) yield [path, bytes.toString('ascii', start, tab).split(' ')]
       start = end + 1
     }
@@ -151,9 +146,7 @@ async function matchesCommit(file, entry) {
   if (!entry) return false
   const info = await statIfPresent(file)
   if (!info?.isFile() || Boolean(info.mode & 0o100) !== (entry.mode === '100755')) return false
-  const bytes = await readFile(file).catch(error => {
-    if (error.code !== 'ENOENT') throw error
-  })
+  const bytes = await readFile(file).catch(ignoreMissing)
   if (!bytes) return false
   const hash = createHash(entry.oid.length === 40 ? 'sha1' : 'sha256')
   return hash.update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === entry.oid
@@ -265,9 +258,7 @@ export async function publish(root, staged, { signal, take = rename, beforeFinal
       refusals.push(`refusing to replace ${path}: it is not a regular file`)
       continue
     }
-    const bytes = info && await readFile(target).catch(error => {
-      if (error.code !== 'ENOENT') throw error
-    })
+    const bytes = info && await readFile(target).catch(ignoreMissing)
     if (!bytes) {
       if (tracked.has(path) || indexed.has(path)) refusals.push(`refusing to replace ${path}: it has uncommitted changes`)
       else steps.push({ action: 'create', path })
@@ -292,9 +283,7 @@ export async function publish(root, staged, { signal, take = rename, beforeFinal
   async function check() {
     const problems = []
     for (const [path, expected] of files) {
-      const bytes = await readFile(join(root, path)).catch(error => {
-        if (error.code !== 'ENOENT') throw error
-      })
+      const bytes = await readFile(join(root, path)).catch(ignoreMissing)
       if (!bytes) problems.push('Missing: ' + path)
       else if (!bytes.equals(expected)) problems.push('Changed: ' + path)
     }
@@ -312,7 +301,6 @@ export async function publish(root, staged, { signal, take = rename, beforeFinal
     return null
   }
 
-  signal?.throwIfAborted()
   await mkdir(area, { recursive: true })
   const pending = await mkdtemp(join(area, 'publish-'))
   const incoming = join(pending, 'new')
@@ -327,6 +315,7 @@ export async function publish(root, staged, { signal, take = rename, beforeFinal
       await mkdir(dirname(source), { recursive: true })
       await writeFile(source, files.get(path))
     }
+    signal?.throwIfAborted()
     for (const { action, path } of steps) {
       const target = join(root, path)
       if (action !== 'remove') await mkdir(dirname(target), { recursive: true })
@@ -386,47 +375,9 @@ export async function publish(root, staged, { signal, take = rename, beforeFinal
   return moved ? kept : null
 }
 
-async function entries(directory) {
-  return readdir(directory, { withFileTypes: true }).catch(error => {
-    if (error.code === 'ENOENT') return []
-    throw error
-  })
-}
-
 async function requireDirectory(path) {
-  const info = await lstat(path).catch(error => {
-    if (error.code !== 'ENOENT') throw error
-  })
+  const info = await statIfPresent(path)
   if (info && !info.isDirectory()) throw new Error('Expected directory: ' + path)
-}
-
-export async function cleanStagedFonts(kit) {
-  const publicPath = join(kit, 'public')
-  const generated = join(kit, '.generated')
-  await requireDirectory(publicPath)
-  await requireDirectory(generated)
-  const unexpected = (await entries(publicPath)).find(entry => entry.name !== 'fonts' || !entry.isDirectory())
-  if (unexpected) throw new Error('unexpected file in kit/paper-kit/public: ' + unexpected.name)
-  const unknownFont = (await entries(join(publicPath, 'fonts')))
-    .find(entry => !entry.isFile() || !fontPaths.includes('fonts/' + entry.name))
-  if (unknownFont) throw new Error('unexpected file in kit/paper-kit/public/fonts: ' + unknownFont.name)
-  const area = join(kit, '.astro')
-  await mkdir(area, { recursive: true })
-  let kept
-  for (const path of ['fonts.css', ...fontPaths]) {
-    const css = path === 'fonts.css'
-    const file = join(css ? generated : publicPath, path)
-    if (!await statIfPresent(file)) continue
-    kept ??= await mkdtemp(join(area, 'replaced-'))
-    const taken = join(kept, basename(path))
-    await rename(file, taken)
-    const source = join(kit, '..', css ? 'dist' : 'assets', path)
-    const bytes = await readFile(source).catch(error => { if (error.code !== 'ENOENT') throw error })
-    const expected = css && bytes ? Buffer.from(bytes.toString().replaceAll('../assets/fonts/', '/fonts/')) : bytes
-    if (expected && (await lstat(taken)).isFile() && (await readFile(taken)).equals(expected)) await rm(taken)
-  }
-  if (kept && (await readdir(kept)).length) console.log('Kept staged files with other contents in ' + relative(root, kept))
-  else if (kept) await rmdir(kept)
 }
 
 async function main(args) {
@@ -449,25 +400,17 @@ async function main(args) {
     await withSiteLock(root, async lock => {
       abort.signal.throwIfAborted()
       await checkVendor(root)
-      if (!check) committedOutput(root)
-      if (await statIfPresent(join(root, prerender))) {
-        await mkdir(join(root, stagingArea), { recursive: true })
-        const kept = await mkdtemp(join(root, stagingArea, 'replaced-'))
-        await rename(join(root, prerender), join(kept, 'prerender'))
-        console.log('Kept the files of a failed build in ' + relative(root, kept))
-      }
       await requireDirectory(docs)
       for (const directory of directories) await requireDirectory(join(docs, directory))
       // Publish reads Git and the live files itself; only --check compares against this snapshot.
       const current = check ? await inventory(docs, undefined, path => {
         if (pages.includes(path)) throw new Error('Expected regular output file: ' + path)
       }) : undefined
-      await cleanStagedFonts(join(root, 'kit/paper-kit'))
       const stage = await mkdtemp(join(tmpdir(), 'pvhv-site-'))
       try {
         await build(stage, lock)
         abort.signal.throwIfAborted()
-        const staged = await validateStaging(stage, join(root, 'kit/assets'))
+        const staged = await validateStaging(join(stage, 'out'), join(root, 'kit/assets'))
         abort.signal.throwIfAborted()
         if (check) {
           const problems = differences(staged, current)

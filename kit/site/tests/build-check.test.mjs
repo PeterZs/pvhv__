@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { cleanStagedFonts, differences, inventory, validateStaging } from '../build.mjs'
+import { differences, inventory, validateStaging } from '../build.mjs'
 import { root } from '../vendor.mjs'
 
 const assets = join(root, 'kit/assets')
@@ -62,34 +62,4 @@ test('staging rejects unexpected directories and does not follow symlinks', asyn
   await symlink(join(assets, 'fonts'), join(stage, '_astro/escape'))
   await assert.rejects(validateStaging(stage, assets), /Expected regular output file or directory: _astro\/escape/)
   await assert.rejects(inventory(stage), /Expected regular output file or directory: _astro\/escape/)
-})
-
-test('staged cleanup validates all public paths before removing the known files', async t => {
-  const dir = await staging(t)
-  const kit = join(dir, 'paper-kit')
-  await mkdir(join(dir, 'assets/fonts'), { recursive: true })
-  await mkdir(join(dir, 'dist'))
-  await writeFile(join(dir, 'assets/fonts/SHA256SUMS'), 'sums')
-  await writeFile(join(dir, 'dist/fonts.css'), '../assets/fonts/a')
-  await mkdir(join(kit, 'public/fonts'), { recursive: true })
-  await mkdir(join(kit, '.generated'))
-  const known = join(kit, 'public/fonts/SHA256SUMS')
-  const extra = join(kit, 'public/fonts/extra [한글].txt')
-  const css = join(kit, '.generated/fonts.css')
-  const unrelated = join(kit, '.generated/keep.txt')
-  for (const file of [known, extra, css, unrelated]) await writeFile(file, 'keep')
-  await assert.rejects(cleanStagedFonts(kit), /unexpected file in kit\/paper-kit\/public\/fonts:/)
-  for (const file of [known, extra, css, unrelated]) assert.equal(await readFile(file, 'utf8'), 'keep')
-  await rm(extra)
-  await cleanStagedFonts(kit)
-  const area = join(kit, '.astro')
-  const [kept] = await readdir(area)
-  assert.match(kept, /^replaced-/)
-  for (const name of ['SHA256SUMS', 'fonts.css']) assert.equal(await readFile(join(area, kept, name), 'utf8'), 'keep')
-  await writeFile(known, 'sums')
-  await writeFile(css, '/fonts/a')
-  await cleanStagedFonts(kit)
-  assert.deepEqual(await readdir(area), [kept])
-  for (const file of [known, css]) await assert.rejects(readFile(file), { code: 'ENOENT' })
-  assert.equal(await readFile(unrelated, 'utf8'), 'keep')
 })
