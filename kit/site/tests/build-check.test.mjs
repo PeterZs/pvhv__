@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { cleanStagedFonts, differences, inventory, validateStaging } from '../build.mjs'
+import { differences, inventory, validateStaging } from '../build.mjs'
 import { root } from '../vendor.mjs'
 
 const assets = join(root, 'kit/assets')
@@ -62,22 +62,4 @@ test('staging rejects unexpected directories and does not follow symlinks', asyn
   await symlink(join(assets, 'fonts'), join(stage, '_astro/escape'))
   await assert.rejects(validateStaging(stage, assets), /Expected regular output file or directory: _astro\/escape/)
   await assert.rejects(inventory(stage), /Expected regular output file or directory: _astro\/escape/)
-})
-
-test('staged cleanup validates all public paths before removing the known files', async t => {
-  const kit = await staging(t)
-  await mkdir(join(kit, 'public/fonts'), { recursive: true })
-  await mkdir(join(kit, '.generated'))
-  const known = join(kit, 'public/fonts/SHA256SUMS')
-  const extra = join(kit, 'public/fonts/extra [한글].txt')
-  const css = join(kit, '.generated/fonts.css')
-  const unrelated = join(kit, '.generated/keep.txt')
-  for (const file of [known, extra, css, unrelated]) await writeFile(file, 'keep')
-  await assert.rejects(cleanStagedFonts(kit), /unexpected file in kit\/paper-kit\/public\/fonts:/)
-  for (const file of [known, extra, css, unrelated]) assert.equal(await readFile(file, 'utf8'), 'keep')
-  await rm(extra)
-  await cleanStagedFonts(kit)
-  await cleanStagedFonts(kit)
-  for (const file of [known, css]) await assert.rejects(readFile(file), { code: 'ENOENT' })
-  assert.equal(await readFile(unrelated, 'utf8'), 'keep')
 })

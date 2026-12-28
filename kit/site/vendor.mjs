@@ -1,8 +1,9 @@
+import { isUtf8 } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { constants } from 'node:fs'
-import { lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { constants, existsSync } from 'node:fs'
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const root = fileURLToPath(new URL('../../', import.meta.url))
@@ -21,19 +22,58 @@ const required = [
 const prefixes = ['layouts', 'components', 'lib', 'styles', 'scripts']
   .map(name => 'paper-kit/src/' + name + '/')
 const fullSha = /^[0-9a-f]{40}$/
-const isVendored = path => required.includes(path) || prefixes.some(prefix => path.startsWith(prefix))
+const isVendored = path => path === 'paper-kit/astro.shared.mjs' || required.includes(path) || prefixes.some(prefix => path.startsWith(prefix))
 const isOwned = path => path === manifestPath || path.startsWith('kit/site/') ||
   /^kit\/paper-kit\/(content\/(project|ui)\.(en|ko)\.json$|src\/(pages|site)\/)/.test(path)
 
+const docs = 'docs'
+const stdio = ['ignore', 'pipe', 'pipe']
+let localNames
+export function gitEnv() {
+  localNames ??= execFileSync('git', ['rev-parse', '--local-env-vars'], { stdio, encoding: 'utf8' }).trim().split('\n')
+    .concat('GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS')
+  return Object.fromEntries(Object.entries(process.env).filter(([name]) => !localNames.includes(name)))
+}
+
+export const printable = raw => isUtf8(raw) ? raw.toString() : raw.toString('latin1')
+  .replace(/[^ -~]|\\/g, c => '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0'))
+
+export function gitPath(raw) {
+  if (!isUtf8(raw)) throw new Error(`Git reports a path that is not valid UTF-8: ${printable(raw)}. Rename or remove it, then retry.`)
+  return raw.toString()
+}
+
 function git(directory, args) {
   return execFileSync('git', ['-C', directory, ...args], {
-    maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    env: gitEnv(), maxBuffer: 16 * 1024 * 1024, stdio,
   })
 }
 
-const paths = bytes => bytes.toString('utf8').split('\0').filter(Boolean)
+const paths = (bytes, keep = () => true) => bytes.toString('latin1').split('\0').filter(Boolean)
+  .map(name => Buffer.from(name, 'latin1')).filter(raw => keep(raw.toString())).map(gitPath)
+
+// Give a moved file back to its path and leave a separate copy at its kept path, which holds the bytes at every step.
+// Return text for the error: empty, or why the file is only at its kept path.
+export async function putBack(kept, target) {
+  const [copy, original] = ['.copy', '.original'].map(suffix => join(dirname(kept), randomUUID() + suffix))
+  try {
+    await copyFile(kept, copy, constants.COPYFILE_EXCL)
+    await link(kept, original)
+    await rename(copy, kept)
+    await link(original, target)
+    await unlink(original).catch(() => {})
+    return ''
+  } catch (error) {
+    await rename(original, kept).catch(() => {})
+    await rm(copy, { force: true }).catch(() => {})
+    return '; it could not be put back: ' + (error.code === 'EEXIST' ? 'another file is at ' + target : error.message)
+  }
+}
+
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const safePath = path => path.split('/').every(part => part && !['.', '..', '.git'].includes(part))
+
+export const ignoreMissing = error => { if (error.code !== 'ENOENT') throw error }
 
 async function directory(repo, path, create = false) {
   let current = repo
@@ -45,9 +85,7 @@ async function directory(repo, path, create = false) {
 }
 
 export async function withSiteLock(repo, operation) {
-  await directory(repo, lockDir, true)
-  const lock = await open(join(repo, lockDir, 'site.lock'),
-    constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600)
+  const lock = await open(join(repo, 'kit'), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
   try {
     await new Promise((done, reject) => {
       const child = spawn('flock', ['--exclusive', '3'], {
@@ -59,6 +97,7 @@ export async function withSiteLock(repo, operation) {
         else reject(new Error('flock exited with ' + (signal ?? code)))
       })
     })
+    await directory(repo, lockDir).catch(ignoreMissing)
     return await operation(lock.fd)
   } finally {
     await lock.close()
@@ -80,7 +119,7 @@ function validatePaths(files) {
 }
 
 function studioPaths(studio, commit) {
-  return paths(git(studio, ['ls-tree', '-r', '--name-only', '-z', commit])).filter(isVendored).sort()
+  return paths(git(studio, ['ls-tree', '-r', '--name-only', '-z', commit]), isVendored).sort()
 }
 
 async function readRegular(repo, path) {
@@ -90,25 +129,34 @@ async function readRegular(repo, path) {
   return readFile(target)
 }
 
-// The caller holds the site lock.
-export async function checkVendor(repo, studio) {
-  const manifest = JSON.parse(await readRegular(repo, manifestPath))
+async function readManifest(repo) {
+  const bytes = await readRegular(repo, manifestPath)
+  let manifest
+  try { manifest = JSON.parse(bytes) } catch { throw new Error('Invalid kit/VENDOR.json') }
   if (manifest?.studio !== studioName || typeof manifest.commit !== 'string' || !fullSha.test(manifest.commit) ||
       !manifest.files || typeof manifest.files !== 'object' || Array.isArray(manifest.files)) {
     throw new Error('Invalid kit/VENDOR.json')
   }
+  return { bytes, manifest }
+}
+
+async function unlistedFiles(repo, listed) {
+  const errors = []
+  const siteFiles = new Set(paths(git(repo, ['ls-files', '-co', '--exclude-standard', '-z', '--', 'kit', docs])))
+  for (const path of siteFiles) {
+    if (path.startsWith('kit/') && !isOwned(path) && !listed.has(path.slice(4)) &&
+        await lstat(join(repo, path)).catch(ignoreMissing)) errors.push('Unlisted kit file: ' + path)
+  }
+  return errors
+}
+
+// The caller holds the site lock.
+export async function checkVendor(repo, studio) {
+  const { manifest } = await readManifest(repo)
   const files = Object.keys(manifest.files)
   const errors = validatePaths(files)
   const listed = new Set(files)
-  const siteFiles = new Set(paths(git(repo, ['ls-files', '-co', '--exclude-standard', '-z', '--', 'kit'])))
-  for (const path of siteFiles) {
-    if (!isOwned(path) && !listed.has(path.slice(4))) {
-      const info = await lstat(join(repo, path)).catch(error => {
-        if (error.code !== 'ENOENT') throw error
-      })
-      if (info) errors.push('Unlisted kit file: ' + path)
-    }
-  }
+  errors.push(...await unlistedFiles(repo, listed))
   let expected
   if (studio) {
     expected = new Set(studioPaths(studio, manifest.commit))
@@ -138,6 +186,11 @@ export async function checkVendor(repo, studio) {
 }
 
 async function update(repo, studio, ref) {
+  const area = join(repo, lockDir)
+  for (const name of await readdir(area).catch(ignoreMissing) ?? []) {
+    if (!name.startsWith('replaced-') || !existsSync(join(area, name, 'kit'))) continue
+    console.log(`An earlier update kept the files that it moved in ${lockDir}/${name}`)
+  }
   const commit = git(studio, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}'])
     .toString('utf8').trim()
   if (!fullSha.test(commit)) throw new Error('Invalid studio commit: ' + commit)
@@ -145,37 +198,58 @@ async function update(repo, studio, ref) {
   const errors = validatePaths(files)
   if (errors.length) throw new Error(errors.join('\n'))
 
-  const temporary = await mkdtemp(join(repo, lockDir, 'vendor-'))
-  try {
-    const hashes = {}
-    const manifest = join(temporary, 'VENDOR.json')
-    for (const path of files) {
-      const bytes = git(studio, ['show', commit + ':' + path])
-      const target = join(temporary, path)
-      await mkdir(dirname(target), { recursive: true })
-      await writeFile(target, bytes)
-      hashes[path] = digest(bytes)
-    }
-    await writeFile(manifest, JSON.stringify({ studio: studioName, commit, files: hashes }, null, 2) + '\n')
+  const incoming = new Map(files.map(path => [path, git(studio, ['show', commit + ':' + path])]))
+  const hashes = Object.fromEntries(files.map(path => [path, digest(incoming.get(path))]))
+  incoming.set('VENDOR.json', Buffer.from(JSON.stringify({ studio: studioName, commit, files: hashes }, null, 2) + '\n'))
+  const previous = await readManifest(repo).catch(ignoreMissing)
+  const listed = previous?.manifest.files ?? {}
+  const names = new Set([...Object.keys(listed).filter(path => path !== 'VENDOR.json'), ...incoming.keys()])
+  if (previous) listed['VENDOR.json'] = digest(previous.bytes)
+  errors.push(...await unlistedFiles(repo, names))
+  const changes = new Map()
+  for (const path of names) {
+    if (!incoming.has(path) && (!safePath(path) || !isVendored(path))) throw new Error('Unexpected vendored path: ' + path)
+    const bytes = await readRegular(repo, 'kit/' + path).catch(ignoreMissing)
+    if (bytes ? incoming.get(path)?.equals(bytes) : !incoming.has(path)) continue
+    if (bytes && digest(bytes) !== listed[path]) {
+      errors.push(Object.hasOwn(listed, path) ? `Changed kit file: kit/${path} differs from kit/VENDOR.json` : 'Unlisted kit file: kit/' + path)
+    } else changes.set(path, bytes && listed[path])
+  }
+  if (errors.length) throw new Error([...errors, 'The update changed nothing. Move or restore these files, then repeat it.'].join('\n'))
 
-    const previous = paths(git(repo, ['ls-files', '-co', '--exclude-standard', '-z', '--', 'kit']))
-      .map(path => path.slice(4)).filter(path => safePath(path) && isVendored(path))
-    for (const path of new Set([...previous, ...files])) {
-      await directory(repo, dirname('kit/' + path), true)
-      const info = await lstat(join(repo, 'kit', path)).catch(error => {
-        if (error.code !== 'ENOENT') throw error
-      })
-      if (info && !info.isFile()) throw new Error('Expected regular file: ' + path)
+  if (!changes.size) return
+  await directory(repo, lockDir, true)
+  const recovery = await mkdtemp(join(area, 'replaced-'))
+  const temporary = join(recovery, 'incoming')
+  const notice = 'Kept the replaced and removed files in ' + relative(repo, recovery)
+  let moved = false
+  try {
+    await mkdir(temporary)
+    for (const [path, bytes] of incoming) {
+      if (changes.has(path)) await writeFile(join(temporary, digest(path)), bytes)
     }
-    // Withhold the manifest until every replacement and deletion has completed.
-    await rm(join(repo, manifestPath), { force: true })
-    for (const path of files) await rename(join(temporary, path), join(repo, 'kit', path))
-    for (const path of previous) {
-      if (!Object.hasOwn(hashes, path)) await rm(join(repo, 'kit', path), { force: true })
+    for (const [path, expected] of changes) {
+      const target = join(repo, 'kit', path)
+      if (expected) {
+        const kept = join(recovery, 'kit', path)
+        await mkdir(dirname(kept), { recursive: true, mode: 0o700 })
+        await rename(target, kept)
+        moved = true
+        if (await readRegular(recovery, 'kit/' + path).then(digest, () => null) !== expected) {
+          throw new Error(`kit/${path} changed during the update; its bytes are at ${kept}` + await putBack(kept, target))
+        }
+      }
+      if (incoming.has(path)) {
+        await directory(repo, dirname('kit/' + path), true)
+        await link(join(temporary, digest(path)), target)
+      }
     }
-    await rename(manifest, join(repo, manifestPath))
+    if (moved) console.log(notice)
+  } catch (error) {
+    if (moved) error.message += '\n' + notice
+    throw error
   } finally {
-    await rm(temporary, { recursive: true, force: true })
+    await rm(moved ? temporary : recovery, { recursive: true, force: true }).catch(error => console.error(error.message))
   }
 }
 

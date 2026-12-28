@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { closeSync, openSync, readFileSync } from 'node:fs'
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -78,39 +78,6 @@ test('invalid vendor update leaves its previous manifest and files in place', as
   assert.match(run(dir, dir, 'kit/site/vendor.mjs', 'check').output, /VENDOR: PASS/)
 })
 
-test('a build with an unexpected public file leaves both generated paths and the file intact', async t => {
-  const dir = await fixture(t)
-  const kit = join(dir, 'kit/paper-kit')
-  const name = 'keep [한글].txt'
-  const files = ['public/' + name, 'public/fonts/staged.woff2', '.generated/fonts.css']
-  await mkdir(join(kit, 'public/fonts'), { recursive: true })
-  await mkdir(join(kit, '.generated'))
-  for (const file of files) await writeFile(join(kit, file), file)
-  const result = run(dir, dir, 'kit/site/build.mjs', '--check')
-  assert.equal(result.status, 1)
-  assert.ok(result.output.includes('BUILD: unexpected file in kit/paper-kit/public: ' + name), result.output)
-  for (const file of files) assert.equal(await readFile(join(kit, file), 'utf8'), file)
-  await assert.rejects(readFile(join(kit, '.astro/build.lock')), { code: 'ENOENT' })
-})
-
-test('build cleanup rejects a symlink in place of public or its fonts directory', async t => {
-  const dir = await fixture(t)
-  const publicPath = join(dir, 'kit/paper-kit/public')
-  const target = join(dir, 'outside')
-  await mkdir(join(target, 'fonts'), { recursive: true })
-  const marker = join(target, 'fonts/data')
-  await writeFile(marker, 'keep')
-  await symlink(target, publicPath)
-  const build = () => run(dir, dir, 'kit/site/build.mjs', '--check')
-  assert.match(build().output, /BUILD: Unlisted kit file: kit\/paper-kit\/public/)
-  assert.equal(await readFile(marker, 'utf8'), 'keep')
-  await rm(publicPath)
-  await mkdir(publicPath)
-  await symlink(join(target, 'fonts'), join(publicPath, 'fonts'))
-  assert.match(build().output, /BUILD: unexpected file in kit\/paper-kit\/public: fonts/)
-  assert.equal(await readFile(marker, 'utf8'), 'keep')
-})
-
 test('site lock serializes checks and releases after a failure', async t => {
   const dir = await fixture(t)
   const order = []
@@ -148,7 +115,14 @@ test('updating twice uses the same manifest and never replaces site-owned conten
   const commit = JSON.parse(before).commit
   const available = spawnSync('git', ['-C', studio, 'cat-file', '-e', commit], { stdio: 'ignore' })
   if (available.status !== 0) return t.skip('studio source checkout unavailable')
-  await writeFile(join(kit, 'dist/fonts.css'), 'changed')
+  const css = join(kit, 'dist/fonts.css')
+  const original = await readFile(css)
+  await writeFile(css, 'changed')
+  const refused = run(dir, dir, 'kit/site/vendor.mjs', 'update', '--studio', studio, '--commit', commit)
+  assert.equal(refused.status, 1)
+  assert.ok(refused.output.includes('Changed kit file: kit/dist/fonts.css'), refused.output)
+  assert.equal(await readFile(css, 'utf8'), 'changed')
+  await writeFile(css, original)
   let updated
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = run(dir, dir, 'kit/site/vendor.mjs', 'update', '--studio', studio, '--commit', commit)
