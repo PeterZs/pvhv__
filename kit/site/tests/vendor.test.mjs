@@ -148,7 +148,14 @@ test('updating twice uses the same manifest and never replaces site-owned conten
   const commit = JSON.parse(before).commit
   const available = spawnSync('git', ['-C', studio, 'cat-file', '-e', commit], { stdio: 'ignore' })
   if (available.status !== 0) return t.skip('studio source checkout unavailable')
-  await writeFile(join(kit, 'dist/fonts.css'), 'changed')
+  const css = join(kit, 'dist/fonts.css')
+  const original = await readFile(css)
+  await writeFile(css, 'changed')
+  const refused = run(dir, dir, 'kit/site/vendor.mjs', 'update', '--studio', studio, '--commit', commit)
+  assert.equal(refused.status, 1)
+  assert.ok(refused.output.includes('Changed kit file: kit/dist/fonts.css'), refused.output)
+  assert.equal(await readFile(css, 'utf8'), 'changed')
+  await writeFile(css, original)
   let updated
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = run(dir, dir, 'kit/site/vendor.mjs', 'update', '--studio', studio, '--commit', commit)

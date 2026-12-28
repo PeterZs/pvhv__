@@ -2,9 +2,10 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { link, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { checkVendor, root, withSiteLock } from './vendor.mjs'
+import { checkVendor, gitEnv, gitPath, prerender, printable, putBack, root, withSiteLock } from './vendor.mjs'
 
 const pages = ['index.html', 'ko/index.html']
 const directories = ['_astro', 'ko', 'fonts']
@@ -108,9 +109,8 @@ async function statIfPresent(path) {
 
 function committedOutput(root) {
   const stdio = ['ignore', 'pipe', 'pipe']
-  const env = { ...process.env }
-  const git = args => execFileSync('git', ['-C', root, '--literal-pathspecs', ...args, '--', ...publishedPaths], {
-    env, maxBuffer: 64 * 1024 * 1024, stdio,
+  const git = args => execFileSync('git', ['-C', root, '--literal-pathspecs', ...args, '--', outputRoot], {
+    env: gitEnv(), maxBuffer: 64 * 1024 * 1024, stdio,
   })
 
   function* records(bytes) {
@@ -118,32 +118,21 @@ function committedOutput(root) {
       const end = bytes.indexOf(0, start)
       const tab = bytes.indexOf(9, start)
       if (end < 0 || tab < 0 || tab >= end) throw new Error('unexpected Git output')
-      const rawPath = bytes.subarray(tab + 1, end)
-      const path = rawPath.toString('utf8')
-      // A lossy name yields no path, so it never stands for its UTF-8 alias.
-      yield [rawPath.equals(Buffer.from(path)) ? path : undefined, bytes.toString('ascii', start, tab).split(' '), rawPath]
+      const path = gitPath(bytes.subarray(tab + 1, end))
+      // Decode all of docs, but publish only the generated paths.
+      if (publishedPaths.some(name => path === name || path.startsWith(name + '/'))) yield [path, bytes.toString('ascii', start, tab).split(' ')]
       start = end + 1
     }
   }
 
   try {
-    const localNames = execFileSync('git', ['rev-parse', '--local-env-vars'], { stdio })
-    for (const name of localNames.toString().trim().split('\n')) delete env[name]
-    for (const name of ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS']) {
-      delete env[name]
-    }
-
     const index = new Map()
     for (const [path, [mode, oid, stage]] of records(git(['ls-files', '-s', '-z']))) {
-      if (path === undefined) continue
       index.set(path, !index.has(path) && stage === '0' ? { mode, oid } : null)
     }
     const tracked = new Set()
-    const trackedNames = []
     const committed = new Map()
-    for (const [path, [mode, type, oid], rawPath] of records(git(['ls-tree', '-r', '-z', 'HEAD']))) {
-      trackedNames.push(rawPath)
-      if (path === undefined) continue
+    for (const [path, [mode, type, oid]] of records(git(['ls-tree', '-r', '-z', 'HEAD']))) {
       tracked.add(path)
       const entry = index.get(path)
       if (type === 'blob' && (mode === '100644' || mode === '100755') &&
@@ -151,7 +140,7 @@ function committedOutput(root) {
         committed.set(path, { mode, oid })
       }
     }
-    return { tracked, trackedNames, indexed: new Set(index.keys()), committed }
+    return { tracked, indexed: new Set(index.keys()), committed }
   } catch (error) {
     const message = error.stderr?.toString().trim() || error.message
     throw new Error('refusing to publish: cannot read the last commit: ' + message.split('\n')[0], { cause: error })
@@ -191,7 +180,7 @@ async function checkOutputTrees(root) {
       if (error.code === 'ENOENT') return
     }
     // A listed .git name is refused even when its folder cannot be entered.
-    if (name.equals(gitEntry)) throw new Error('Git metadata in output: ' + path.toString())
+    if (name.equals(gitEntry)) throw new Error('Git metadata in output: ' + printable(path))
     if (!info) return
     if (info.isDirectory()) {
       const children = await readdir(target, { encoding: 'buffer' }).catch(error => {
@@ -202,7 +191,7 @@ async function checkOutputTrees(root) {
         await visit(Buffer.concat([path, separator, child]), child)
       }
     } else if (!info.isFile()) {
-      throw new Error('Expected regular output file or directory: ' + path.toString())
+      throw new Error('Expected regular output file or directory: ' + printable(path))
     }
   }
   for (const parent of outputParents) {
@@ -221,7 +210,7 @@ async function checkOutputTrees(root) {
 
 // Callers hold the site lock. Tests replace take and beforeFinalCheck to simulate a save.
 // staged maps paths below docs/ to bytes, as validateStaging returns them; messages name paths from the repository root.
-export async function publish(root, staged, { take = rename, beforeFinalCheck = async () => {} } = {}) {
+export async function publish(root, staged, { signal, take = rename, beforeFinalCheck = async () => {} } = {}) {
   await requireDirectory(join(root, outputRoot))
   for (const directory of directories) await requireDirectory(join(root, outputRoot, directory))
   const files = new Map([...staged].map(([path, bytes]) => [`${outputRoot}/${path}`, bytes]))
@@ -236,13 +225,13 @@ export async function publish(root, staged, { take = rename, beforeFinalCheck = 
     }
   }
   const unlisted = await checkOutputTrees(root)
-  const { tracked, trackedNames, indexed, committed } = committedOutput(root)
+  const { tracked, indexed, committed } = committedOutput(root)
   // A folder that cannot be listed may hide a .git entry or a link beside a published or committed file.
-  const outputNames = [...files.keys()].map(path => Buffer.from(path)).concat(trackedNames)
+  const outputNames = [...files.keys(), ...tracked].map(path => Buffer.from(path))
   for (const { path, code } of unlisted) {
     const folder = Buffer.concat([path, Buffer.from('/')])
     if (outputNames.some(name => name.subarray(0, folder.length).equals(folder))) {
-      throw new Error(`refusing to publish: cannot list ${path.toString()} (${code}), which holds published or committed files`)
+      throw new Error(`refusing to publish: cannot list ${printable(path)} (${code}), which holds published or committed files`)
     }
   }
   const steps = []
@@ -323,6 +312,7 @@ export async function publish(root, staged, { take = rename, beforeFinalCheck = 
     return null
   }
 
+  signal?.throwIfAborted()
   await mkdir(area, { recursive: true })
   const pending = await mkdtemp(join(area, 'publish-'))
   const incoming = join(pending, 'new')
@@ -368,8 +358,7 @@ export async function publish(root, staged, { take = rename, beforeFinalCheck = 
           return false
         })
         if (!unchanged) {
-          await link(taken, target).catch(() => {})
-          throw new Error(`refusing to ${action} ${path}: it changed during publish${detail}; its bytes are at ${taken}`)
+          throw new Error(`refusing to ${action} ${path}: it changed during publish${detail}; its bytes are at ${taken}` + await putBack(taken, target))
         }
       }
       if (action === 'remove') continue
@@ -421,8 +410,23 @@ export async function cleanStagedFonts(kit) {
   const unknownFont = (await entries(join(publicPath, 'fonts')))
     .find(entry => !entry.isFile() || !fontPaths.includes('fonts/' + entry.name))
   if (unknownFont) throw new Error('unexpected file in kit/paper-kit/public/fonts: ' + unknownFont.name)
-  await rm(join(generated, 'fonts.css'), { force: true })
-  for (const path of fontPaths) await rm(join(publicPath, path), { force: true })
+  const area = join(kit, '.astro')
+  await mkdir(area, { recursive: true })
+  let kept
+  for (const path of ['fonts.css', ...fontPaths]) {
+    const css = path === 'fonts.css'
+    const file = join(css ? generated : publicPath, path)
+    if (!await statIfPresent(file)) continue
+    kept ??= await mkdtemp(join(area, 'replaced-'))
+    const taken = join(kept, basename(path))
+    await rename(file, taken)
+    const source = join(kit, '..', css ? 'dist' : 'assets', path)
+    const bytes = await readFile(source).catch(error => { if (error.code !== 'ENOENT') throw error })
+    const expected = css && bytes ? Buffer.from(bytes.toString().replaceAll('../assets/fonts/', '/fonts/')) : bytes
+    if (expected && (await lstat(taken)).isFile() && (await readFile(taken)).equals(expected)) await rm(taken)
+  }
+  if (kept && (await readdir(kept)).length) console.log('Kept staged files with other contents in ' + relative(root, kept))
+  else if (kept) await rmdir(kept)
 }
 
 async function main(args) {
@@ -445,6 +449,13 @@ async function main(args) {
     await withSiteLock(root, async lock => {
       abort.signal.throwIfAborted()
       await checkVendor(root)
+      if (!check) committedOutput(root)
+      if (await statIfPresent(join(root, prerender))) {
+        await mkdir(join(root, stagingArea), { recursive: true })
+        const kept = await mkdtemp(join(root, stagingArea, 'replaced-'))
+        await rename(join(root, prerender), join(kept, 'prerender'))
+        console.log('Kept the files of a failed build in ' + relative(root, kept))
+      }
       await requireDirectory(docs)
       for (const directory of directories) await requireDirectory(join(docs, directory))
       // Publish reads Git and the live files itself; only --check compares against this snapshot.
@@ -462,12 +473,16 @@ async function main(args) {
           const problems = differences(staged, current)
           if (problems.length) throw new Error(problems.join('\n'))
         } else {
-          const kept = await publish(root, staged)
+          const kept = await publish(root, staged, { signal: abort.signal })
           if (kept) console.log(`Kept the replaced and removed files in ${kept}`)
         }
+        // The first turn can start after the poll for signals, the second cannot.
+        await setImmediate()
+        await setImmediate()
+        abort.signal.throwIfAborted()
         console.log(`BUILD${check ? '-CHECK' : ''}: PASS (${staged.size} files)`)
       } finally {
-        await rm(stage, { recursive: true, force: true })
+        await rm(stage, { recursive: true, force: true }).catch(error => console.error(error.message))
       }
     })
   } finally {

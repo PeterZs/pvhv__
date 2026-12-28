@@ -103,9 +103,9 @@ async function assertKeptError(dir, attempt, checkMessage) {
   return kept
 }
 
-function changedDuringPublish(dir, action, path) {
+function changedDuringPublish(dir, action, path, detail = '') {
   return (message, kept) => {
-    assert.equal(message, `refusing to ${action} ${out}/${path}: it changed during publish; its bytes are at ${join(dir, kept, out, path)}`)
+    assert.equal(message, `refusing to ${action} ${out}/${path}: it changed during publish; its bytes are at ${join(dir, kept, out, path)}${detail}`)
   }
 }
 
@@ -299,7 +299,7 @@ test('publish retains a taken edit when a newer file occupies the original path'
     }
   }
   const kept = await assertKeptError(dir, publish(dir, staged, { take }),
-    changedDuringPublish(dir, 'remove', '_astro/old.js'))
+    changedDuringPublish(dir, 'remove', '_astro/old.js', '; it could not be put back: another file is at ' + stale))
   const retained = join(dir, kept, out, '_astro/old.js')
   assert.equal(await readFile(retained, 'utf8'), 'old assetedited')
   const current = await inventory(join(dir, out))
@@ -448,6 +448,7 @@ test('publish refuses a folder it cannot list that holds published or committed 
     },
     {
       name: 'nested checkout beside a committed file with a non-UTF-8 name',
+      expected: { message: /not valid UTF-8: docs\/_astro\/chunks\/\\xff\.js/ },
       folder: `${out}/_astro/chunks`,
       arrange: async dir => {
         await mkdir(join(dir, out, '_astro/chunks'))
@@ -789,7 +790,7 @@ test('publish propagates a failed take and can retry after the cause clears', as
   assert.deepEqual(await inventory(join(dir, out)), staged)
 })
 
-test('publish restores a taken file when verifying its bytes fails', async t => {
+test('publish keeps a taken file it cannot read or put back', async t => {
   if (process.getuid?.() === 0) {
     t.skip('root can read mode 000 files')
     return
@@ -800,17 +801,13 @@ test('publish restores a taken file when verifying its bytes fails', async t => 
     await rename(path, saved)
     if (path === font) await chmod(saved, 0o000)
   }
-  try {
-    const kept = await assertKeptError(dir, publish(dir, staged, { take }), (message, kept) => {
-      const [reason, location] = message.split('; its bytes are at ')
-      assert.match(reason, new RegExp(String.raw`^refusing to replace ${out}/fonts/a\.txt: it changed during publish \(EACCES.*\)$`))
-      assert.equal(location, join(dir, kept, out, 'fonts/a.txt'))
-    })
-    assert.equal((await lstat(font)).mode & 0o777, 0o000)
-    assert.equal((await lstat(join(dir, kept, out, 'fonts/a.txt'))).mode & 0o777, 0o000)
-  } finally {
-    await chmod(font, 0o644)
-  }
+  const kept = await assertKeptError(dir, publish(dir, staged, { take }), (message, kept) => {
+    const [reason, location] = message.split('; its bytes are at ')
+    assert.match(reason, new RegExp(String.raw`^refusing to replace ${out}/fonts/a\.txt: it changed during publish \(EACCES.*\)$`))
+    assert.ok(location.startsWith(join(dir, kept, out, 'fonts/a.txt') + '; it could not be put back: EACCES'))
+  })
+  await assert.rejects(lstat(font), { code: 'ENOENT' })
+  assert.equal((await lstat(join(dir, kept, out, 'fonts/a.txt'))).mode & 0o777, 0o000)
   assert.equal(await readFile(join(dir, out, 'index.html'), 'utf8'), 'EN 1')
   assert.deepEqual(await pending(dir), [])
 })
@@ -862,8 +859,9 @@ test('publish never treats a lossy Git filename as its UTF-8 alias', async t => 
   git(dir, ['add', '-A'])
   git(dir, ['commit', '-q', '-m', 'invalid UTF-8 filename'])
   await writeFile(join(dir, out, alias), 'same')
-  assert.equal(await publish(dir, staged), await keptDirectory(dir))
+  const before = await inventory(join(dir, out))
+  await assert.rejects(publish(dir, staged), /not valid UTF-8: docs\/_astro\/a\\xff\.js/)
   assert.equal(await readFile(raw, 'utf8'), 'same')
-  assert.deepEqual(await inventory(join(dir, out)), new Map(staged).set(alias, Buffer.from('same')))
-  assert.deepEqual(await pending(dir), [])
+  assert.deepEqual(await inventory(join(dir, out)), before)
+  assert.deepEqual(await areaEntries(dir), [])
 })
